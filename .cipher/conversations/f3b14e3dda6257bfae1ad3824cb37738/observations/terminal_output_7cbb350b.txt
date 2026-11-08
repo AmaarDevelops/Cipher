@@ -1,0 +1,834 @@
+"""
+Cipher Solo v1 �?" single-agent pipeline on OpenHands.
+
+  SYNTH �+' brief + permission on risky requests (0 LLM)
+  SOLO  �+' one agent: plan �+' code �+' verify �+' fix (full tools)
+  GATES �+' deps / boot / smoke (0 LLM) �?" must pass before COMPLETE
+  SHIP  �+' optional git commit + push / gh (synthesizer yes) so Actions can run
+  SYNTH �+' mission report (never silent COMPLETE)
+
+Usage:
+
+  python pipeline_solo.py "..." --workspace C:\\oh\\project
+  CIPHER_REQUEST=... python pipeline_solo.py --workspace C:\\oh\\project
+
+  CIPHER_AUTO_YES=1   �+' never prompt (CI)
+  CIPHER_ASK_ALWAYS=1 �+' prompt before every mission
+  CIPHER_NO_SYNTH=1   �+' legacy silent mode
+  CIPHER_NO_SHIP=1   �+' skip git commit/push phase
+  Gates: auto profile + scoped pytest when finish/product files name a target
+  CIPHER_FULL_GATES=1 �+' always full pytest suite
+  CIPHER_VERBOSE=1   �+' full OpenHands logs (default: quiet)
+  CIPHER_MODE=consult|implement �+' force mission mode
+  CIPHER_NO_INTENT_LLM=1 �+' skip LLM intent (heuristic fallback only)
+  CIPHER_INTENT_MODEL=�?� �+' model for intent classify (use when main model is agentic-only)
+"""
+
+from __future__ import annotations
+
+_MISSION_T0: float | None = None
+_LAST_LOCAL_OPS_REPLY: str | None = None  # set when local-ops answered; REPL must not re-send old log
+
+import argparse
+import os
+import re
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from openhands.sdk import Conversation
+
+from roles import load_env, make_llm, make_solo
+from synthesizer import (
+    is_verbose,
+    maybe_approve_gate_repair,
+    maybe_approve_ship,
+    maybe_approve_start,
+    mission_close,
+    mission_open,
+    progress,
+    report_phase,
+    dim,
+    bold,
+    green,
+    red,
+    cyan,
+    activity_label,
+    print_answer,
+)
+
+
+
+
+def _extract_finish_message(log_text: str) -> str:
+    """
+    Pull the agent's final user-facing answer from quiet-mode log text.
+
+    OpenHands emits different banners:
+      - "Finish with message:"
+      - "Message from Agent"
+      - final prose + BROKEN FILE / CAUSE
+
+    Multi-turn logs: only the LAST turn section (after last ===== turn).
+    Never prefer an intermediate "Summary: file_editor ..." tool line.
+    """
+    if not log_text:
+        return ""
+    marker = "===== turn "
+    if marker in log_text:
+        log_text = log_text[log_text.rfind(marker) :]
+    lines = log_text.splitlines()
+
+    def is_chrome(s: str) -> bool:
+        s = s.strip()
+        if not s:
+            return True
+        if s.startswith("Tokens:") or s.startswith("Agent Action"):
+            return True
+        if s.startswith("Observation") or s.startswith("--- SOLO"):
+            return True
+        if "SOLO phase finished" in s:
+            return True
+        if s.startswith("===== turn"):
+            return True
+        if s.startswith("Tool:") or s.startswith("Result:"):
+            return True
+        if s.startswith("Action:") or s.startswith("Arguments:"):
+            return True
+        if s.startswith("Reasoning:") or s.startswith("kind:"):
+            return True
+        if "Working directory:" in s or "Exit code:" in s:
+            return True
+        if s.startswith("dY"?") or s.startswith("dY??") or s.startswith("�o.") or s.startswith("�?O"):
+            return True
+        # unicode box-drawing separators
+        if s.startswith("�"?") or s.startswith("�"?") or "�"?�"?�"?�"?" in s[:8]:
+            return True
+        return False
+
+    def is_tool_summary(s: str) -> bool:
+        low = s.strip().lower()
+        if not low.startswith("summary:"):
+            return False
+        body = low[8:].strip()
+        return body.startswith(
+            ("file_editor", "terminal", "run", "{", "tool", "browser", "task")
+        )
+
+    def collect_from(i: int, *, strip_label: bool = True) -> str:
+        chunk: list[str] = []
+        first = lines[i].rstrip()
+        if strip_label and ":" in first:
+            # "Finish with message: text" or "Message from Agent"
+            after = first.split(":", 1)[1].strip()
+            if after and not after.startswith("�"?"):
+                chunk.append(after)
+        blank_streak = 0
+        for j in range(i + 1, len(lines)):
+            s = lines[j].rstrip()
+            st = s.strip()
+            if is_chrome(st):
+                # allow single blank; stop on chrome after content started
+                if chunk and st.startswith("Tokens:"):
+                    break
+                if chunk and (
+                    st.startswith("Agent Action")
+                    or st.startswith("Observation")
+                    or "SOLO phase finished" in st
+                ):
+                    break
+                if not st:
+                    blank_streak += 1
+                    if blank_streak >= 3 and chunk:
+                        break
+                    continue
+                continue
+            if is_tool_summary(st):
+                if chunk:
+                    break
+                continue
+            blank_streak = 0
+            chunk.append(st)
+        return "\n".join(chunk).strip()
+
+    # 1) OpenHands final banner: "Message from Agent"
+    msg_idxs = [
+        i
+        for i, ln in enumerate(lines)
+        if "message from agent" in ln.lower()
+    ]
+    if msg_idxs:
+        text = collect_from(msg_idxs[-1])
+        if len(text) >= 8:
+            return text
+
+    # 2) "Finish with message"
+    finish_idxs = [
+        i
+        for i, ln in enumerate(lines)
+        if "finish with message" in ln.lower()
+    ]
+    if finish_idxs:
+        text = collect_from(finish_idxs[-1])
+        if len(text) >= 8:
+            return text
+
+    # 3) Block around last BROKEN FILE / CAUSE (include ranked lists above)
+    broken_idxs = [i for i, ln in enumerate(lines) if "BROKEN FILE:" in ln]
+    if broken_idxs:
+        i = broken_idxs[-1]
+        start_i = max(0, i - 40)
+        block: list[str] = []
+        for ln in lines[start_i : min(len(lines), i + 5)]:
+            st = ln.strip()
+            if not st or is_chrome(st) or is_tool_summary(st):
+                continue
+            if st.lower().startswith("summary:") and is_tool_summary(st):
+                continue
+            block.append(st)
+        text = "\n".join(block).strip()
+        if len(text) >= 8:
+            return text
+
+    # 4) Last non-tool Summary: (agent narrative summary only)
+    for i in range(len(lines) - 1, -1, -1):
+        st = lines[i].strip()
+        if st.lower().startswith("summary:") and not is_tool_summary(st):
+            text = collect_from(i)
+            if len(text) > 40:
+                return text
+            break
+
+    # 5) Trailing prose
+    prose: list[str] = []
+    for line in reversed(lines):
+        s = line.strip()
+        if is_chrome(s) and prose:
+            break
+        if not s:
+            if prose:
+                prose.append("")
+            continue
+        if is_tool_summary(s) or s.startswith("{") or s.startswith("$"):
+            continue
+        if s.startswith("===== turn"):
+            break
+        prose.append(s)
+        if len(prose) >= 40:
+            break
+    prose.reverse()
+    text = "\n".join(prose).strip()
+    return text if len(text) >= 12 else ""
+
+
+
+def _make_conversation(agent, workspace: Path, *, conversation_id=None):
+    """Create OpenHands Conversation; use persistence when the SDK supports it.
+
+    OpenHands expects conversation_id to be a UUID (code calls .hex on it).
+    A plain str like "cipher-session" raises: 'str' object has no attribute 'hex'.
+    """
+    import uuid
+
+    ws = str(workspace)
+    persist = Path(workspace) / ".cipher" / "conversations"
+    try:
+        persist.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        persist = None
+
+    if conversation_id is None:
+        conversation_id = uuid.uuid4()
+    elif isinstance(conversation_id, str):
+        try:
+            conversation_id = uuid.UUID(conversation_id)
+        except ValueError:
+            # Stable per-workspace id from namespace UUID (valid UUID, .hex works)
+            conversation_id = uuid.uuid5(uuid.NAMESPACE_URL, f"cipher:{ws}")
+
+    kwargs = {"agent": agent, "workspace": ws}
+    if persist is not None:
+        kwargs["persistence_dir"] = str(persist)
+        kwargs["conversation_id"] = conversation_id
+    try:
+        return Conversation(**kwargs)
+    except TypeError:
+        # Older SDK without persistence kwargs �?" still pass id if accepted
+        try:
+            return Conversation(agent=agent, workspace=ws, conversation_id=conversation_id)
+        except TypeError:
+            return Conversation(agent=agent, workspace=ws)
+
+
+
+class _ActivityTee:
+    """File-like tee: agent log + live activity lines (CLI + phone).
+
+    Parses OpenHands-style tool lines and emits short human status:
+      reading x.py A� editing y.go A� running tests A� creating z.md
+    """
+
+    encoding = "utf-8"
+    name = "<cipher-activity-tee>"
+    mode = "w"
+    errors = "replace"
+    newlines = None
+    closed = False
+
+    def __init__(self, logf, workspace: Path | None = None):
+        self._logf = logf
+        self._buf = ""
+        self._last = ""
+        self._last_t = 0.0
+        self._ws = str(workspace).replace("\\", "/").lower() if workspace else ""
+        self._recent: list[str] = []  # rolling window for multi-line tool JSON
+        self.encoding = getattr(logf, "encoding", None) or "utf-8"
+        self.name = getattr(logf, "name", self.name)
+
+    def write(self, data) -> int:
+        if data is None:
+            return 0
+        if isinstance(data, bytes):
+            try:
+                data = data.decode(self.encoding or "utf-8", errors="replace")
+            except Exception:
+                data = data.decode("utf-8", errors="replace")
+        if not data:
+            return 0
+        try:
+            self._logf.write(data)
+            self._logf.flush()
+        except Exception:
+            pass
+        self._buf += data
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            self._maybe_status(line)
+        return len(data)
+
+    def flush(self) -> None:
+        try:
+            self._logf.flush()
+        except Exception:
+            pass
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self):
+        try:
+            return self._logf.fileno()
+        except Exception:
+            raise OSError("tee has no fileno")
+
+    def readable(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def _short_path(self, path: str) -> str:
+        p = (path or "").strip().strip('"').strip("'")
+        p = p.replace("\\\\", "/").replace("\\", "/")
+        if self._ws and p.lower().startswith(self._ws):
+            p = p[len(self._ws) :].lstrip("/")
+        # strip drive if still present
+        if len(p) > 2 and p[1] == ":":
+            p = p[2:].lstrip("/")
+        parts = [x for x in p.split("/") if x and x not in (".", "..")]
+        if len(parts) > 3:
+            p = "/".join(parts[-3:])
+        elif parts:
+            p = "/".join(parts)
+        return p or "file"
+
+    def _emit(self, msg: str) -> None:
+        import time as _time
+        now = _time.time()
+        # Dedupe identical lines for 2s (tool spam)
+        if msg == self._last and (now - self._last_t) < 2.0:
+            return
+        self._last = msg
+        self._last_t = now
+        try:
+            progress(msg)  # CLI + phone activity/status
+        except Exception:
+            pass
+
+    def _window_text(self) -> str:
+        return "\n".join(self._recent[-12:])
+
+    def _parse_file_editor(self, blob: str) -> bool:
+        """Return True if we emitted from file_editor-like content."""
+        # Compact single-line JSON-ish
+        m = re.search(
+            r'(?i)(?:file_editor|FileEditorAction|fileeditor)[^\n]{0,200}?"command"\s*:\s*"(create|str_replace|view|insert|undo_edit)"[^"]{0,200}?"path"\s*:\s*"([^"]+)"',
+            blob,
+        )
+        if not m:
+            m = re.search(
+                r'(?i)"path"\s*:\s*"([^"]+)"[^"]{0,200}?"command"\s*:\s*"(create|str_replace|view|insert|undo_edit)"',
+                blob,
+            )
+            if m:
+                path, cmd = m.group(1), m.group(2).lower()
+            else:
+                path = cmd = None
+        else:
+            cmd, path = m.group(1).lower(), m.group(2)
+
+        if path and cmd:
+            short = self._short_path(path)
+            if cmd == "view":
+                self._emit(f"reading {short}")
+            elif cmd == "create":
+                self._emit(f"creating {short}")
+            elif cmd in ("str_replace", "insert"):
+                self._emit(f"editing {short}")
+            else:
+                self._emit(f"touching {short}")
+            return True
+
+        # Summary: file_editor path-only
+        if re.search(r"(?i)file_editor|FileEditorAction", blob):
+            pm = re.search(
+                r'(?i)(?:path|file)["\s:=]+["\']?([A-Za-z]:\\[^"\'\s]+|/[^"\'\s]+\.\w{1,8}|src[/\\][^"\'\s]+|[^"\'\s]+\.(py|go|rs|ts|tsx|js|jsx|md|toml|json|cpp|h|hpp|c|java|kt|cs|rb|php))',
+                blob,
+            )
+            if not pm:
+                pm = re.search(
+                    r'([A-Za-z]:\\[^\s"\']+\.\w{1,8}|src[/\\][^\s"\']+\.\w{1,8}|[^\s"\']+\.(py|go|rs|ts|js|md|toml|json|cpp|h|hpp|c|java|kt))',
+                    blob,
+                )
+            if pm:
+                short = self._short_path(pm.group(1))
+                low = blob.lower()
+                if "view" in low or "read" in low:
+                    self._emit(f"reading {short}")
+                elif "create" in low:
+                    self._emit(f"creating {short}")
+                else:
+                    self._emit(f"editing {short}")
+                return True
+        return False
+
+    def _parse_terminal(self, blob: str) -> bool:
+        tm = re.search(
+            r'(?i)(?:terminal|Tool:\s*terminal|execute_bash)[^\n]{0,120}["\']([^"\']{2,160})["\']',
+            blob,
+        )
+        if not tm:
+            tm = re.search(
+                r'(?i)"command"\s*:\s*"((?:Get-|Set-|Remove-|git |python |py |pytest |pip |npm |npx |cargo |go |dir |cd |cmake |make |gcc |g\+\+|clang |dotnet |mvn |gradle |rustc )[^"]{0,160})"',
+                blob,
+            )
+        if not tm:
+            # bare Summary: terminal: cmd
+            tm = re.search(
+                r'(?i)Summary:\s*terminal:\s*(.+)$',
+                blob,
+                re.M,
+  <response clipped><NOTE>Due to the max output limit, only part of the full response has been shown to you.</NOTE> = threading.Lock()
+    local_queue: list[tuple[str, str]] = []  # Phase D: (line, source) while busy
+    stop_requested = threading.Event()  # Phase D: phone/CLI stop
+
+    def _queue_depth() -> int:
+        return len(local_queue)
+
+    def _run_turn(line: str, *, source: str) -> None:
+        nonlocal workspace, session
+        # Stop meta can run even while busy
+        low = (line or "").strip().lower()
+        body = low.split(" : ", 1)[-1].strip() if " : " in low else low
+        if any(t in body for t in ("__cipher_stop__", "/stop", "stop cipher", "cancel mission")):
+            stop_requested.set()
+            progress("stop requested �?" will halt after current tool step when possible")
+            try:
+                from phone_link import notify_phone
+                notify_phone("Stop requested. Finishing current step, then idle.", kind="system")
+            except Exception:
+                pass
+            return
+        if not turn_lock.acquire(blocking=False):
+            # Phase D: queue instead of drop
+            if len(local_queue) >= 8:
+                progress("queue full �?" drop oldest")
+                try:
+                    local_queue.pop(0)
+                except Exception:
+                    pass
+            local_queue.append((line, source))
+            progress(f"queued ({len(local_queue)} waiting)")
+            try:
+                from phone_link import notify_phone
+                notify_phone(
+                    f"Queued ({len(local_queue)} waiting). Say stop or �<r Stop to cancel current.",
+                    kind="system",
+                )
+            except Exception:
+                pass
+            return
+        try:
+            stop_requested.clear()
+            _run_turn_inner(line, source=source)
+        finally:
+            turn_lock.release()
+            # Drain one queued mission
+            if local_queue and not stop_requested.is_set():
+                nxt_line, nxt_src = local_queue.pop(0)
+                progress(f"dequeue �+' next ({len(local_queue)} left)")
+                try:
+                    from phone_link import notify_phone
+                    notify_phone(f"Starting queued request ({len(local_queue)} left)�?�", kind="system")
+                except Exception:
+                    pass
+                _run_turn(nxt_line, source=nxt_src)
+
+    def _run_turn_inner(line: str, *, source: str) -> None:
+        nonlocal workspace, session
+        if source == "phone":
+            progress(f"phone �?� {line[:120]}")
+        # Meta commands (diff / raw log) �?" never run the agent
+        def _meta_cmd(raw: str) -> str | None:
+            low = (raw or "").strip().lower()
+            if " : " in low:
+                low = low.split(" : ", 1)[-1].strip()
+            if low.startswith("workspace ") and " : " in (raw or "").lower():
+                low = (raw or "").lower().split(" : ", 1)[-1].strip()
+            # exact or contained tokens from phone menu
+            if any(t in low for t in ("__cipher_raw_log__", "/raw", "/log", "show last log")):
+                return "raw"
+            if any(t in low for t in ("__cipher_diff__", "/diff", "show diff", "files changed")):
+                return "diff"
+            return None
+
+        meta = _meta_cmd(line)
+        if meta == "raw":
+            progress("sending raw log to phone")
+            try:
+                _notify_phone_raw_log(workspace)
+            except Exception as e:
+                progress(f"raw log failed: {e}")
+                try:
+                    from phone_link import notify_phone
+                    notify_phone(f"Raw log failed: {e}", kind="system")
+                except Exception:
+                    pass
+            return
+        if meta == "diff":
+            progress("sending files/diff to phone")
+            try:
+                _notify_phone_phase_b(workspace, since_ts=_MISSION_T0)
+            except Exception as e:
+                progress(f"diff push failed: {e}")
+                try:
+                    from phone_link import notify_phone
+                    notify_phone(f"Diff failed: {e}", kind="system")
+                except Exception:
+                    pass
+            return
+
+        # Phase E: LLM risk gate (keywords only if API fails)
+        try:
+            from phone_link import phone_enabled, wait_phone_yes_no
+            if source == "phone" and phone_enabled():
+                needs, why = _phone_needs_approval(line)
+                if needs:
+                    progress(f"risk gate �+' approval ({why})")
+                    ok = wait_phone_yes_no(
+                        f"Risk check: {why}. Yes to allow, No to cancel.",
+                        default_no=True,
+                    )
+                    if not ok:
+                        progress("risky action declined")
+                        return
+        except Exception as e:
+            progress(f"safety gate skip: {e}")
+
+        turn_ws = workspace
+        turn_line = line
+        try:
+            from phone_link import parse_workspace
+            turn_ws_s, turn_line = parse_workspace(line, str(workspace))
+            turn_ws = Path(turn_ws_s)
+            if turn_ws.resolve() != workspace.resolve():
+                if turn_ws.is_dir():
+                    progress(f"workspace �+' {turn_ws}")
+                    try:
+                        from phone_link import status as phone_status
+                        phone_status(f"Workspace: {turn_ws}")
+                    except Exception:
+                        pass
+                    workspace = turn_ws.resolve()
+                    session = SoloSession(workspace)
+                else:
+                    progress(f"workspace missing: {turn_ws} �?" using {workspace}")
+                    turn_ws = workspace
+        except Exception:
+            turn_ws = workspace
+            turn_line = line
+        if stop_requested.is_set():
+            progress("stopped before agent")
+            try:
+                from phone_link import notify_phone
+                notify_phone("Stopped.", kind="system")
+            except Exception:
+                pass
+        else:
+            run_solo_pipeline(turn_line, turn_ws, session=session)
+        if phone_inbox is not None:
+            global _LAST_LOCAL_OPS_REPLY
+            local_already = _LAST_LOCAL_OPS_REPLY
+            _LAST_LOCAL_OPS_REPLY = None
+            ans = ""
+            try:
+                from phone_link import extract_answer_for_phone as _ex, notify_phone as _np, mission_done as _md
+            except Exception:
+                _ex = extract_answer_for_phone
+                _np = notify_phone
+                _md = None
+            # Local-ops already notify_phone'd the real message �?" do NOT replay last_solo.log
+            if local_already:
+                print(f"[phone] skip re-send (local-ops already answered, len={len(local_already)})", flush=True)
+            else:
+                try:
+                    if _ex:
+                        ans = (_ex(turn_ws) or "").strip()
+                except Exception as e:
+                    print(f"[phone] extract failed: {e}", flush=True)
+                try:
+                    if _np:
+                        import time as _t
+                        _t.sleep(1.2)
+                        if ans:
+                            spoken = ans
+                            try:
+                                from phone_link import strip_harness_footer as _sh
+                                spoken = _sh(ans)
+                            except Exception:
+                                pass
+                            ok = _np(spoken, kind="answer")
+                            print(f"[phone] answer sent ok={ok} len={len(spoken)}", flush=True)
+                            if not ok:
+                                _t.sleep(3.0)
+                                ok2 = _np(spoken[:500], kind="answer")
+                                print(f"[phone] answer retry ok={ok2}", flush=True)
+                        else:
+                            ok = _np("Cipher finished.", kind="system")
+                            print(f"[phone] empty-answer ping ok={ok}", flush=True)
+                except Exception as e:
+                    print(f"[phone] notify failed: {e}", flush=True)
+            try:
+                if _md:
+                    _md()
+                else:
+                    from phone_link import mission_done
+                    mission_done()
+            except Exception:
+                pass
+            # Phase B: only after real agent work (local-ops does not touch product files)
+            if not local_already:
+                try:
+                    _notify_phone_phase_b(turn_ws, since_ts=_MISSION_T0)
+                except Exception:
+                    pass
+            try:
+                from phone_link import push_workspaces_to_phone
+                push_workspaces_to_phone(turn_ws)
+            except Exception:
+                pass
+
+    _banner()
+    if phone_inbox is not None:
+        progress("phone supervision on �?" missions run in this folder")
+
+    tin = threading.Thread(target=_input_loop, name="cipher-stdin", daemon=True)
+    tin.start()
+    tph = None
+    if phone_inbox is not None:
+        tph = threading.Thread(target=_phone_pump, name="cipher-phone-pump", daemon=True)
+        tph.start()
+
+    try:
+        from synthesizer import _get_console
+        console = _get_console()
+    except Exception:
+        console = None
+
+    while True:
+        if console is not None:
+            console.print("[bold cyan]cipher>[/bold cyan] ", end="")
+        else:
+            print(cyan("cipher> "), end="", flush=True)
+
+        try:
+            kind, line = line_q.get()
+        except KeyboardInterrupt:
+            print()
+            progress("interrupted �?" exit to leave, or next request")
+            continue
+
+        if kind == "eof":
+            print()
+            break
+
+        # reprint source for phone so chat context is clear on laptop
+        if kind == "phone":
+            print(line)
+        elif kind == "user":
+            pass  # already typed
+
+        if not line:
+            continue
+        low = line.lower().strip()
+        if low in ("exit", "quit", "q", ":q", "/exit", "/quit"):
+            break
+        if low in ("/verbose", "/v", "verbose"):
+            os.environ["CIPHER_VERBOSE"] = "1"
+            progress("verbose on (full agent logs)")
+            continue
+        if low in ("/quiet", "/q", "quiet"):
+            os.environ["CIPHER_VERBOSE"] = "0"
+            progress("quiet on")
+            continue
+        if low in ("help", "/help", "?"):
+            print(dim("  type a request �?" same as always"))
+            print(dim("  phone missions (if --phone) share this session"))
+            print(dim("  /verbose  /quiet  exit"))
+            continue
+        try:
+            _run_turn(line, source=kind)
+        except KeyboardInterrupt:
+            print()
+            progress("mission interrupted")
+            continue
+        except Exception as e:
+            progress(f"error: {e}")
+            if notify_phone:
+                try:
+                    notify_phone(f"Cipher error: {e}")
+                except Exception:
+                    pass
+            continue
+
+    stop_input.set()
+    if phone_inbox is not None:
+        phone_inbox.stop()
+        if notify_phone:
+            try:
+                notify_phone("Cipher offline.")
+            except Exception:
+                pass
+    session.close()
+    progress("bye")
+    return 0
+
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_env()
+    p = argparse.ArgumentParser(
+        description="Cipher Solo v1 �?" single agent plan�+'code�+'verify on OpenHands"
+    )
+    p.add_argument(
+        "request",
+        nargs="?",
+        default="",
+        help="User software request (also: --request, --file, or CIPHER_REQUEST)",
+    )
+    p.add_argument(
+        "--request",
+        "-r",
+        dest="request_flag",
+        default="",
+        help="Request string (preferred for launchers)",
+    )
+    p.add_argument(
+        "--file",
+        "-f",
+        dest="request_file",
+        default="",
+        help="Read request from a text file (e.g. PROMPT.txt)",
+    )
+    p.add_argument(
+        "--workspace",
+        "-w",
+        default=os.getenv("OH_WORKSPACE", str(Path.cwd())),
+        help="Project directory (default: cwd)",
+    )
+    p.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Full OpenHands logs (default: quiet human progress)",
+    )
+    p.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        help="Force quiet mode",
+    )
+    p.add_argument(
+        "--phone",
+        action="store_true",
+        help="Accept phone missions in this workspace (same agent as typing at cipher>)",
+    )
+    args = p.parse_args(argv)
+    if args.verbose:
+        os.environ["CIPHER_VERBOSE"] = "1"
+    if args.quiet:
+        os.environ["CIPHER_VERBOSE"] = "0"
+        os.environ["CIPHER_QUIET"] = "1"
+
+    req = (args.request_flag or args.request or "").strip()
+    if not req and args.request_file:
+        path = Path(args.request_file)
+        if not path.is_file():
+            print(f"Request file not found: {path}")
+            return 2
+        req = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not req:
+        req = (os.getenv("CIPHER_REQUEST") or "").strip()
+
+    def _is_phone_flag_token(s: str) -> bool:
+        t = (s or "").strip().lower()
+        return bool(re.match(r"^[-/]{0,2}phon[e]?$", t))
+
+    if _is_phone_flag_token(req):
+        os.environ["CIPHER_PHONE"] = "1"
+        req = ""
+        os.environ.pop("CIPHER_REQUEST", None)
+
+    phone_on = bool(getattr(args, "phone", False)) or (
+        (os.getenv("CIPHER_PHONE") or "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    if phone_on:
+        os.environ["CIPHER_PHONE"] = "1"
+
+    if not req:
+        return run_repl(Path(args.workspace), phone=phone_on)
+
+    # One-shot with phone still notifies answer when CIPHER_PHONE set
+    code = run_solo_pipeline(req, Path(args.workspace))
+    if (os.getenv("CIPHER_PHONE") or "").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            from phone_link import extract_answer_for_phone, notify_phone
+            ans = extract_answer_for_phone(Path(args.workspace))
+            if ans:
+                notify_phone(ans)
+        except Exception:
+            pass
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+[The command completed with exit code 0.]
+[Current working directory: C:/oh/Cipher]
+[Python interpreter: C:\oh\.venv\Scripts\python.exe]
+[Command finished with exit code 0]

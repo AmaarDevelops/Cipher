@@ -4,13 +4,21 @@
 Message from User ─────────────────────────────────────────────────────────────────────────────────────────────
 
 USER REQUEST:
-cypherd DCA full named project
+Only improve how finish messages are printed to the terminal in pipeline_solo.py (or synthesizer). Even 
+spacing, wrap long lines, no raw source dumps as answers. Touch as few functions as possible. Do not refactor 
+intent, phone, or gates. Stop after one focused change.
+
+*** PHASE A LOCK: IMPLEMENT ***
+User wants workspace changes. Edit files; do not stop at a pure explanation.
 
 WORKSPACE: C:\oh\Cipher
 
 PRE-RUN TEST OUTPUT (if any — useful signal, not always a build contract):
 shape: pytest=False django=False flask=False node=False make=False cmake=False c=False cargo=False go=False
 (no tests/ or test_*.py — greenfield or no automated tests; plan from USER REQUEST and existing files only)
+
+LAST SHIP RECORD (trust this if user asks did you push):
+(no ship recorded this session)
 
 You are Cipher Solo — general software engineer (CLI, C, library, pipeline, API; web only if asked).
 
@@ -34,9 +42,13 @@ IMPLEMENT (build / fix / refactor / add / append / change code):
   - Always include exact VERIFY command(s) in the finish message (e.g. python -m pytest tests/test_x.py::test_y
 -q).
 
+
 MIXED ("find X then change X"): IMPLEMENT — make the change.
 
 Never default to Flask/web/Django unless the user asked for a web app.
+
+PHONE / SERVER OPS: Local server start/stop/status only. Report localhost (and LAN IP if useful). Do not invent
+public tunnel URLs.
 
 WINDOWS / POWERSHELL — PHASE C (mandatory; violations waste turns):
 - NEVER: && || ls -la find head grep rm -f rm -rf mkdir -p heredocs cat << EOF
@@ -63,102 +75,42 @@ ACCURACY: In finish summaries, state real paths and counts (e.g. how many helper
 not say 001-006 if 001-090 exist. Prefer Get-ChildItem / measure before claiming scope.
 
 
-Tokens: ↑ input (total 61.44K) • cache hit (total 0.00%) •  reasoning (total 58) • ↓ output (total 599) • $ 
-(total 0.00)
+Tokens: ↑ input (total 1.24M) • cache hit (total 71.21%) •  reasoning (total 1.25K) • ↓ output (total 8.14K) • 
+$ (total 0.00)
 
-Agent Action ──────────────────────────────────────────────────────────────────────────────────────────────────
-
-Summary: List Cipher workspace
-
-Reasoning:
-The user is asking "cypherd DCA full named project". This is ambiguous. Let me check existing files/project 
-memory for context. I need to read first before acting, since it's unclear. Let me check AGENTS.md and the 
-workspace.
-
-$ Get-ChildItem C:\oh\Cipher
-
-Tokens: ↑ input 10.78K (total 72.22K) • cache hit 0.00% (total 0.00%) •  reasoning 57 (total 115) • ↓ output 82
-(total 681) • $ (total 0.00)
-
-Observation ───────────────────────────────────────────────────────────────────────────────────────────────────
-
-Tool: terminal
-Result:
-Directory: C:\oh\Cipher
-
-
-Mode                 LastWriteTime         Length Name                                                         
-----                 -------------         ------ ----                                                         
-d-----         9/16/2026   9:54 PM                .cipher                                                      
-d-----         9/17/2026   1:49 PM                __pycache__                                                  
--a----         9/16/2026   9:56 PM            551 AGENTS.md                                                    
--a----         8/26/2026  10:26 PM           2925 AGENT_CONTRACT_SOLO.md                                       
--a----         9/15/2026   1:19 AM            304 cipher.cmd                                                   
--a----         9/17/2026   1:55 PM           3910 cipher.ps1                                                   
--a----         9/16/2026   1:34 PM           1335 cipher_always_on.ps1                                         
--a----         8/30/2026   1:31 PM           2410 install_cipher.ps1                                           
--a----         9/16/2026  10:03 PM          10875 phone_link.py                                                
--a----         9/17/2026   1:55 PM          96688 pipeline_solo.py                                             
--a----         9/13/2026   1:08 PM          26143 roles.py                                                     
--a----         9/16/2026   1:33 PM           6465 server_ctl.py                                                
--a----         9/15/2026   9:49 PM          21730 synthesizer.py
-
-📁 Working directory: C:/oh/Cipher
-🐍 Python interpreter: C:\oh\.venv\Scripts\python.exe
-✅ Exit code: 0
-
-Agent Action ──────────────────────────────────────────────────────────────────────────────────────────────────
-
-Summary: Read AGENTS.md for context
-
-$ Get-Content C:\oh\Cipher\AGENTS.md
-
-Tokens: ↑ input 11.21K (total 83.43K) • cache hit 95.89% (total 12.89%) •  reasoning 0 (total 115) • ↓ output 
-36 (total 717) • $ (total 0.00)
-
-Observation ───────────────────────────────────────────────────────────────────────────────────────────────────
-
-Tool: terminal
-Result:
-# AGENTS.md
-
-Project notes for Cipher / coding agents.
-
-## Recent agent changes
-
-- 2026-09-16 [edit] __editable__.taskflow-0.1.0.pth, METADATA, RECORD, direct_url.json, taskflow.exe, �?� �?" 
-Created `C:\oh\damn\gluons.txt` (inside `oh` folder, matching previous workspace context) with a short paper on
-gluon...
-- 2026-09-16 [edit] __editable__.taskflow-0.1.0.pth, METADATA, RECORD, direct_url.json, taskflow.exe, �?� �?" 
-Created folder `C:\oh\damn` inside the `oh` parent folder (as requested from workspace `C:\oh\Cipher`). VERIFY:
-`Get-...
-
-📁 Working directory: C:/oh/Cipher
-🐍 Python interpreter: C:\oh\.venv\Scripts\python.exe
-✅ Exit code: 0
-
-Agent Action ──────────────────────────────────────────────────────────────────────────────────────────────────
-
-Summary: Ask clarification on cypherd DCA
-
-Thought:
-The request "cypherd DCA full named project" is ambiguous — it could mean:
-- Rename the workspace/project to "cypherd DCA"?
-- Create a folder/project named "cypherd DCA"?
-- Reference a full name for the existing Cipher/DCA project?
-
-Can you clarify? E.g., should I create a folder/file named `cypherd_DCA`, rename existing files, or update a 
-name reference in an existing file?
-
-Finish with message:
-Clarification needed: request "cypherd DCA full named project" is ambiguous. Existing workspace is 
-`C:\oh\Cipher` with files like `cipher.ps1`, `cipher_always_on.ps1`, `AGENT_CONTRACT_SOLO.md`, 
-`pipeline_solo.py`. Do you want: (a) a new folder/file named `cypherd_DCA`, (b) rename project references, or 
-(c) something else? No files edited yet — read-only review.
-
-BROKEN FILE: none
-CAUSE: consult complete (read-only) — clarification needed before edit
-
-Tokens: ↑ input 11.47K (total 94.9K) • cache hit 97.10% (total 23.06%) •  reasoning 0 (total 115) • ↓ output 
-239 (total 956) • $ (total 0.00)
-
+  [2m· reading PLAN.md[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading AGENTS.md[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading AGENTS.md[0m
+  [2m· reading tests/test_x.py[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading AGENTS.md[0m
+  [2m· reading tests/test_x.py[0m
+  [2m· editing tests/test_x.py[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading AGENTS.md[0m
+  [2m· reading tests/test_x.py[0m
+  [2m· editing tests/test_x.py[0m
+  [2m· creating tests/test_x.py[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading AGENTS.md[0m
+  [2m· reading tests/test_x.py[0m
+  [2m· editing tests/test_x.py[0m
+  [2m· creating tests/test_x.py[0m
+  [2m· creating AGENTS.md/CLAUDE.md[0m
+  [2m· reading PLAN.md[0m
+  [2m· reading index.h[0m
+  [2m· reading AGENTS.md[0m
+  [2m· reading tests/test_x.py[0m
+  [2m· editing tests/test_x.py[0m
+  [2m· creating tests/test_x.py[0m
+  [2m· creating AGENTS.md/CLAUDE.md[0m
+  [2m· reading AGENTS.md/CLAUDE.md[0m

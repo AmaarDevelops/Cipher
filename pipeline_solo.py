@@ -62,6 +62,31 @@ from synthesizer import (
 
 
 
+def _looks_like_source_dump(text: str) -> bool:
+    """True when extraction grabbed code/log chrome instead of a user answer."""
+    if not text or len(text) < 40:
+        return False
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    codeish = 0
+    for ln in lines:
+        s = ln.strip()
+        low = s.lower()
+        if s.startswith(("def ", "class ", "if ", "for ", "while ", "return ", "elif ", "else:")):
+            codeish += 1
+        elif s.startswith(("from ", "import ", "try:", "except ", "with ", "async ")):
+            codeish += 1
+        elif re.match(r"^[a-z_][a-z0-9_]*\s*=\s*", s) and ("(" in s or "[" in s):
+            codeish += 1
+        elif low.startswith(("summary:", "action:", "arguments:", "tool:", "result:")):
+            codeish += 1
+        elif s.endswith(":") and len(s) < 40 and " " not in s.strip(":"):
+            codeish += 1
+    ratio = codeish / max(len(lines), 1)
+    return ratio >= 0.35 or (codeish >= 6 and len(lines) <= 25)
+
+
 def _extract_finish_message(log_text: str) -> str:
     """
     Pull the agent's final user-facing answer from quiet-mode log text.
@@ -73,6 +98,7 @@ def _extract_finish_message(log_text: str) -> str:
 
     Multi-turn logs: only the LAST turn section (after last ===== turn).
     Never prefer an intermediate "Summary: file_editor ..." tool line.
+    Reject source dumps (agent pasted code as the "answer").
     """
     if not log_text:
         return ""
@@ -153,6 +179,13 @@ def _extract_finish_message(log_text: str) -> str:
             chunk.append(st)
         return "\n".join(chunk).strip()
 
+    def accept(text: str, *, min_len: int = 8) -> str | None:
+        if not text or len(text) < min_len:
+            return None
+        if _looks_like_source_dump(text):
+            return None
+        return text
+
     # 1) OpenHands final banner: "Message from Agent"
     msg_idxs = [
         i
@@ -160,8 +193,8 @@ def _extract_finish_message(log_text: str) -> str:
         if "message from agent" in ln.lower()
     ]
     if msg_idxs:
-        text = collect_from(msg_idxs[-1])
-        if len(text) >= 8:
+        text = accept(collect_from(msg_idxs[-1]))
+        if text:
             return text
 
     # 2) "Finish with message"
@@ -171,8 +204,8 @@ def _extract_finish_message(log_text: str) -> str:
         if "finish with message" in ln.lower()
     ]
     if finish_idxs:
-        text = collect_from(finish_idxs[-1])
-        if len(text) >= 8:
+        text = accept(collect_from(finish_idxs[-1]))
+        if text:
             return text
 
     # 3) Block around last BROKEN FILE / CAUSE (include ranked lists above)
@@ -188,16 +221,16 @@ def _extract_finish_message(log_text: str) -> str:
             if st.lower().startswith("summary:") and is_tool_summary(st):
                 continue
             block.append(st)
-        text = "\n".join(block).strip()
-        if len(text) >= 8:
+        text = accept("\n".join(block).strip())
+        if text:
             return text
 
     # 4) Last non-tool Summary: (agent narrative summary only)
     for i in range(len(lines) - 1, -1, -1):
         st = lines[i].strip()
         if st.lower().startswith("summary:") and not is_tool_summary(st):
-            text = collect_from(i)
-            if len(text) > 40:
+            text = accept(collect_from(i), min_len=40)
+            if text:
                 return text
             break
 
@@ -219,8 +252,8 @@ def _extract_finish_message(log_text: str) -> str:
         if len(prose) >= 40:
             break
     prose.reverse()
-    text = "\n".join(prose).strip()
-    return text if len(text) >= 12 else ""
+    text = accept("\n".join(prose).strip(), min_len=12)
+    return text or ""
 
 
 
@@ -1836,17 +1869,59 @@ def _is_ship_only_request(user_request: str) -> bool:
 
 
 
+def _hard_implement_cues(low: str) -> bool:
+    """Strong build/write signals — always beat persona / soft consult phrasing."""
+    cues = (
+        "write the complete",
+        "write a complete",
+        "write the full",
+        "need you to write",
+        "i need you to write",
+        "pipeline script",
+        "complete phase",
+        "phase 1",
+        "phase1",
+        "data ingestion",
+        "feature engineering",
+        "strict technical specifications",
+        "copy-pasteable script",
+        "copy pasteable script",
+        "from scratch",
+        "build a ",
+        "build the ",
+        "build me ",
+        "implement ",
+        "refactor ",
+        "fix the bug",
+        "fix failing",
+        "add a feature",
+        "create a package",
+        "create a cli",
+        "write a short agents.md",
+        "write agents.md",
+        "overwrite ",
+        "rewrite ",
+        "replace completely",
+        "replace the dummy",
+    )
+    return any(c in low for c in cues)
+
+
 def _looks_like_implement(user_request: str) -> bool:
     """True when the user clearly wants code/content changes."""
     low = (user_request or "").strip().lower()
     if not low:
         return False
+    # Hard build/write wins even if the message also has "act as" / explain-ish tone
+    if _hard_implement_cues(low):
+        return True
     if _strong_consult_request(user_request):
         return False
     cues = (
         "build ", "fix ", "implement", "refactor", "add ", "create ",
         "write ", "append ", "replace ", "from scratch", "pytest",
         "update the", "change the", "edit ", "ship this",
+        "pipeline", "featuriz", "ingestion",
     )
     return any(c in low for c in cues)
 
@@ -1855,6 +1930,10 @@ def _strong_consult_request(user_request: str) -> bool:
     """True when the ask is clearly Q&A / explain — must not become a build."""
     low = (user_request or "").strip().lower()
     if not low:
+        return False
+
+    # Spec / deliverable language always wins over role-play preambles ("Act as an expert…")
+    if _hard_implement_cues(low):
         return False
 
     # Explicit edit/implement intent wins over soft words like "summarize the change"
@@ -1892,6 +1971,11 @@ def _strong_consult_request(user_request: str) -> bool:
         "write a short contributing",
         "only in that one place",
         "touch as few files",
+        "write the complete",
+        "pipeline script",
+        "phase 1",
+        "data ingestion",
+        "feature engineering",
     )
     if any(e in low for e in edit_orders):
         return False
@@ -2256,9 +2340,25 @@ def _last_ship_blob(workspace: Path) -> str:
 
 
 def _sanitize_finish_message(text: str) -> str:
-    """Drop tool/chrome fragments that leak into phone summaries."""
+    """Drop tool/chrome fragments that leak into phone/CLI summaries."""
     if not text:
         return ""
+    if _looks_like_source_dump(text):
+        # Keep only lines that look like human prose
+        kept: list[str] = []
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if _looks_like_source_dump(s):
+                continue
+            if s.startswith(("def ", "class ", "return ", "if ", "for ", "from ", "import ")):
+                continue
+            if len(s) > 20 and not s.endswith(":") and " = " not in s[:24]:
+                kept.append(s)
+        text = "\n".join(kept)
+        if not text.strip():
+            return ""
     bad_sub = (
         "process.exit",
         "run() ? 0 : 1",
@@ -2268,6 +2368,8 @@ def _sanitize_finish_message(text: str) -> str:
         "Observation",
         "Tokens:",
         "###PS1JSON###",
+        "Thought:",
+        "kind: \"FileEditor",
     )
     out: list[str] = []
     for ln in text.splitlines():
@@ -2285,6 +2387,9 @@ def _sanitize_finish_message(text: str) -> str:
             continue
         if s.endswith(';"') and " " not in s.strip(';"'):
             continue
+        # collapse internal runs of spaces (uneven paste from logs)
+        if "  " in s and not s.startswith(("•", "-", "*")):
+            s = re.sub(r"[ \t]{2,}", " ", s)
         out.append(s)
     cleaned: list[str] = []
     blank = 0
@@ -2753,16 +2858,18 @@ def _write_last_mission(
 def _unified_solo_message(user_request: str, workspace: Path, pre: str) -> str:
     """Single agent loop: model decides read-only vs edit inside the mission."""
     lock = ""
-    if _strong_consult_request(user_request):
+    # Prefer IMPLEMENT when hard build/write cues present (beats persona preambles)
+    if _looks_like_implement(user_request):
+        lock = (
+            "\n*** PHASE A LOCK: IMPLEMENT ***\n"
+            "User wants workspace changes. Edit files; do not stop at a pure explanation.\n"
+            "Role-play preambles (e.g. 'Act as an expert…') do NOT make this consult-only.\n"
+        )
+    elif _strong_consult_request(user_request):
         lock = (
             "\n*** PHASE A LOCK: CONSULT ***\n"
             "This request is read-only. Do NOT create or edit any product files.\n"
             "No PLAN.md, no scaffold, no install. Answer in finish message only.\n"
-        )
-    elif _looks_like_implement(user_request):
-        lock = (
-            "\n*** PHASE A LOCK: IMPLEMENT ***\n"
-            "User wants workspace changes. Edit files; do not stop at a pure explanation.\n"
         )
     return f"""USER REQUEST:
 {user_request}
@@ -2796,6 +2903,16 @@ IMPLEMENT (build / fix / refactor / add / append / change code):
   - ACCURACY: finish text must match disk (real paths, real counts). Measure before claiming.
   - Always include exact VERIFY command(s) in the finish message (e.g. python -m pytest tests/test_x.py::test_y -q).
 {_phone_finish_style()}
+
+REWRITE / FROM SCRATCH (when user says rewrite, from scratch, replace completely, overwrite, delete old design):
+  - TRUE replace: Remove-Item the named file(s), then file_editor create with FULL new content.
+  - Do NOT keep the previous architecture via small str_replace patches or "legacy optional" paths.
+  - Do NOT invent constraints that contradict the USER REQUEST (no "CSV-only / no external APIs / no pandas"
+    if the user asked for MPRester, matminer, pandas, or live API ingestion).
+  - py_compile + dummy smoke is NOT enough if the request required a different data source or feature set —
+    verify the new design is actually in the file (imports, query/featurizer calls, output columns).
+  - If user says install missing deps (mp-api, matminer, pymatgen, pandas, …): pip install into the active
+    venv, then use them for real — not permanent empty placeholders.
 
 MIXED ("find X then change X"): IMPLEMENT — make the change.
 
@@ -3436,11 +3553,15 @@ def run_repl(workspace: Path, *, phone: bool = False) -> int:
             console.print(
                 f"[dim]  multi-turn · exit · /verbose · /quiet · /help{phone_note}[/dim]"
             )
+            console.print(
+                "[dim]  multi-line: paste full prompt, wait ~1.5s or blank line / /send = ONE mission[/dim]"
+            )
             console.print()
         else:
             print()
             print(bold("Cipher") + dim(f"  {workspace}"))
             print(dim(f"  multi-turn · exit · /verbose · /quiet · /help{phone_note}"))
+            print(dim("  multi-line: paste, wait ~1.5s or blank line / /send = one mission"))
             print()
 
     line_q: queue.Queue = queue.Queue()
@@ -3706,6 +3827,49 @@ def run_repl(workspace: Path, *, phone: bool = False) -> int:
     except Exception:
         console = None
 
+    # Multi-line paste buffer: PowerShell/console paste arrives as many quick lines.
+    # Debounce user lines into ONE mission so long specs are not drip-fed turn-by-turn.
+    _paste_buf: list[str] = []
+    _PASTE_IDLE_SEC = 1.5  # was 0.55 — slow pastes were flushing mid-spec
+    _PASTE_IDLE_EXT_SEC = 2.5  # first line looks incomplete / more bullets coming
+
+    def _line_looks_incomplete(text: str) -> bool:
+        t = (text or "").strip()
+        if not t:
+            return True
+        low = t.lower()
+        if t.endswith(":") or t.endswith(","):
+            return True
+        if low.startswith(("1.", "2.", "3.", "-", "*", "•")):
+            return True
+        # Role preamble without build verbs yet — wait for the real spec
+        if low.startswith("act as ") and not _hard_implement_cues(low):
+            return True
+        if len(t) < 80 and not _hard_implement_cues(low) and not _looks_like_implement(t):
+            return True
+        return False
+
+    def _flush_paste(source: str = "user") -> None:
+        nonlocal _paste_buf
+        if not _paste_buf:
+            return
+        combined = "\n".join(_paste_buf).strip()
+        _paste_buf = []
+        if not combined:
+            return
+        try:
+            _run_turn(combined, source=source)
+        except KeyboardInterrupt:
+            print()
+            progress("mission interrupted")
+        except Exception as e:
+            progress(f"error: {e}")
+            if notify_phone:
+                try:
+                    notify_phone(f"Cipher error: {e}")
+                except Exception:
+                    pass
+
     while True:
         if console is not None:
             console.print("[bold cyan]cipher>[/bold cyan] ", end="")
@@ -3720,6 +3884,7 @@ def run_repl(workspace: Path, *, phone: bool = False) -> int:
             continue
 
         if kind == "eof":
+            _flush_paste()
             print()
             break
 
@@ -3729,10 +3894,38 @@ def run_repl(workspace: Path, *, phone: bool = False) -> int:
         elif kind == "user":
             pass  # already typed
 
-        if not line:
+        # Phone / system: never multi-line-buffer (already one mission)
+        if kind == "phone":
+            if not line:
+                continue
+            low = line.lower().strip()
+            if low in ("exit", "quit", "q", ":q", "/exit", "/quit"):
+                break
+            try:
+                _run_turn(line, source=kind)
+            except KeyboardInterrupt:
+                print()
+                progress("mission interrupted")
+                continue
+            except Exception as e:
+                progress(f"error: {e}")
+                if notify_phone:
+                    try:
+                        notify_phone(f"Cipher error: {e}")
+                    except Exception:
+                        pass
             continue
+
+        # Empty line: end multi-line paste if buffering
+        if not line:
+            if _paste_buf:
+                progress(f"multi-line mission ({len(_paste_buf)} lines)…")
+                _flush_paste()
+            continue
+
         low = line.lower().strip()
         if low in ("exit", "quit", "q", ":q", "/exit", "/quit"):
+            _flush_paste()
             break
         if low in ("/verbose", "/v", "verbose"):
             os.environ["CIPHER_VERBOSE"] = "1"
@@ -3742,13 +3935,65 @@ def run_repl(workspace: Path, *, phone: bool = False) -> int:
             os.environ["CIPHER_VERBOSE"] = "0"
             progress("quiet on")
             continue
+        if low in ("/send", "/go", "/run"):
+            if _paste_buf:
+                progress(f"multi-line mission ({len(_paste_buf)} lines)…")
+                _flush_paste()
+            continue
         if low in ("help", "/help", "?"):
             print(dim("  type a request — same as always"))
+            print(dim("  multi-line: paste then blank line or /send (one mission)"))
             print(dim("  phone missions (if --phone) share this session"))
             print(dim("  /verbose  /quiet  exit"))
             continue
+
+        # Accumulate user lines; if more arrive within idle window, keep buffering
+        _paste_buf.append(line)
+        while True:
+            # Extend idle when buffer still looks like a partial long spec
+            joined = "\n".join(_paste_buf)
+            idle = (
+                _PASTE_IDLE_EXT_SEC
+                if (len(_paste_buf) == 1 and _line_looks_incomplete(_paste_buf[0]))
+                or _line_looks_incomplete(_paste_buf[-1])
+                or (
+                    len(_paste_buf) < 8
+                    and not _hard_implement_cues(joined.lower())
+                    and any(
+                        x in joined.lower()
+                        for x in ("act as ", "here are the", "specifications", "requirements")
+                    )
+                )
+                else _PASTE_IDLE_SEC
+            )
+            try:
+                kind2, line2 = line_q.get(timeout=idle)
+            except queue.Empty:
+                break
+            except Exception:
+                break
+            if kind2 == "eof":
+                line_q.put((kind2, line2))
+                break
+            if kind2 == "phone":
+                # phone interrupts paste: flush text first, re-queue phone
+                line_q.put((kind2, line2))
+                break
+            if not (line2 or "").strip():
+                # explicit blank line ends paste
+                break
+            low2 = line2.lower().strip()
+            if low2 in ("/send", "/go", "/run"):
+                break
+            if low2 in ("exit", "quit", "q", ":q", "/exit", "/quit"):
+                line_q.put((kind2, line2))
+                break
+            _paste_buf.append(line2)
+
+        if len(_paste_buf) > 1:
+            progress(f"multi-line mission ({len(_paste_buf)} lines)…")
         try:
-            _run_turn(line, source=kind)
+            _flush_paste()
         except KeyboardInterrupt:
             print()
             progress("mission interrupted")

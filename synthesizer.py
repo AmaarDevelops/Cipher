@@ -279,13 +279,14 @@ def activity_label(user_request: str) -> str:
 
 
 def print_answer(text: str) -> None:
-    """Readable agent answer: wrapped body, optional files table, dim verify footer."""
+    """Readable agent answer: even spacing, wrapped body, optional files + footer."""
     if not (text or "").strip():
         return
 
     import re as _re
     import textwrap
 
+    WIDTH = 78  # readable column; left pad adds 2 → ~80 total
     raw = text.strip()
     meta: list[tuple[str, str]] = []
     files: list[str] = []
@@ -300,14 +301,24 @@ def print_answer(text: str) -> None:
             meta.append((label, val))
         raw = (raw[: m.start()] + raw[m.end() :]).strip()
 
-    for _ in range(3):
+    for _ in range(4):
         _pull("verify", r"^\s*VERIFY\s*:\s*(.+)$")
         _pull("cause", r"^\s*CAUSE\s*:\s*(.+)$")
         _pull("broken", r"^\s*BROKEN FILE\s*:\s*(.+)$")
 
-    # "Files changed: a, b" or "Files: ..."
+    # Trailing one-liners without newline before label
+    for label, pat in (
+        ("verify", r"(?i)\bVERIFY\s*:\s*(.+)$"),
+        ("cause", r"(?i)\bCAUSE\s*:\s*(.+)$"),
+        ("broken", r"(?i)\bBROKEN FILE\s*:\s*(.+)$"),
+    ):
+        m = _re.search(pat, raw)
+        if m and label not in {k for k, _ in meta}:
+            meta.append((label, m.group(1).strip()))
+            raw = (raw[: m.start()] + raw[m.end() :]).strip()
+
     m_files = _re.search(
-        r"(?i)(?:files changed|files touched|files)\s*:\s*(.+?)(?:\n|$)",
+        r"(?i)(?:files changed|files touched|changed files|files)\s*:\s*(.+?)(?:\n|$)",
         raw,
     )
     if m_files:
@@ -318,8 +329,8 @@ def print_answer(text: str) -> None:
                 files.append(p)
         raw = (raw[: m_files.start()] + raw[m_files.end() :]).strip()
 
-    seen = set()
-    meta_u = []
+    seen: set[str] = set()
+    meta_u: list[tuple[str, str]] = []
     for k, v in meta:
         if k in seen:
             continue
@@ -327,6 +338,7 @@ def print_answer(text: str) -> None:
         meta_u.append((k, v))
     meta = meta_u
 
+    # Normalize lines; collapse 3+ blank → 1
     lines = [ln.rstrip() for ln in raw.splitlines()]
     body_lines: list[str] = []
     blank = 0
@@ -337,44 +349,98 @@ def print_answer(text: str) -> None:
                 body_lines.append("")
             continue
         blank = 0
-        body_lines.append(ln.strip())
+        body_lines.append(_re.sub(r"[ \t]{2,}", " ", ln.strip()))
 
     body = "\n".join(body_lines).strip()
-    if body and len(body_lines) <= 2 and len(body) > 140:
+
+    # Section labels → their own paragraphs
+    if body:
         body = _re.sub(
-            r"\s+(What:|How built:|How:|Structure:|Usage:|Example:|Why:)\s*",
+            r"\s+(What I see|What it's missing|Most impactful|"
+            r"What:|How built:|How:|Structure:|Usage:|Example:|Why:|"
+            r"Files / layout:|Allowed:|Forbidden:)\s*",
             r"\n\n\1 ",
             body,
         )
         body = body.replace(" • ", "\n• ")
+        # Numbered list items on their own lines
+        body = _re.sub(r"(?:^|\s+)(\d+)\.\s+", r"\n\1. ", body)
+        body = body.lstrip("\n")
+
+    # Wall of text (few newlines, long): break into short paragraphs on sentence ends
+    if body.count("\n") <= 1 and len(body) > 160:
+        parts = _re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", body)
+        paras: list[str] = []
+        buf = ""
+        for sent in parts:
+            sent = sent.strip()
+            if not sent:
+                continue
+            if not buf:
+                buf = sent
+            elif len(buf) + 1 + len(sent) < 220:
+                buf = buf + " " + sent
+            else:
+                paras.append(buf)
+                buf = sent
+        if buf:
+            paras.append(buf)
+        body = "\n\n".join(paras)
 
     wrapped: list[str] = []
     for para in body.split("\n"):
         if not para.strip():
-            wrapped.append("")
+            if wrapped and wrapped[-1] != "":
+                wrapped.append("")
             continue
-        if para.startswith(("•", "-", "*", "#")):
+        p = para.strip()
+        if p.startswith(("•", "-", "*")):
             wrapped.extend(
                 textwrap.wrap(
-                    para,
-                    width=88,
+                    p,
+                    width=WIDTH,
                     subsequent_indent="  ",
                     break_long_words=False,
                     break_on_hyphens=False,
                 )
-                or [para]
+                or [p]
+            )
+        elif _re.match(r"^\d+\.\s", p):
+            wrapped.extend(
+                textwrap.wrap(
+                    p,
+                    width=WIDTH,
+                    subsequent_indent="   ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                or [p]
             )
         else:
             wrapped.extend(
                 textwrap.wrap(
-                    para,
-                    width=88,
+                    p,
+                    width=WIDTH,
                     break_long_words=False,
                     break_on_hyphens=False,
                 )
-                or [para]
+                or [p]
             )
-    body = "\n".join(wrapped).strip()
+    # Single blank between paragraphs only
+    body_out: list[str] = []
+    blank = 0
+    for ln in wrapped:
+        if not ln:
+            blank += 1
+            if blank <= 1 and body_out:
+                body_out.append("")
+            continue
+        blank = 0
+        body_out.append(ln)
+    body = "\n".join(body_out).strip()
+
+    def _pad(s: str) -> str:
+        return ("  " + s) if s else ""
 
     console = _get_console()
     if console is not None:
@@ -386,7 +452,8 @@ def print_answer(text: str) -> None:
         console.print()
         console.print(Rule(style="cipher.muted", characters="─"))
         if body:
-            console.print(Padding(Text(body), (1, 2, 0, 2)))
+            # One blank line above/below body; consistent 2-space indent via Padding
+            console.print(Padding(Text(body), (1, 2, 1, 2)))
 
         if files:
             table = Table(
@@ -399,10 +466,9 @@ def print_answer(text: str) -> None:
             table.add_column("files", style="cipher.body", no_wrap=False)
             for f in files[:12]:
                 table.add_row(f)
-            console.print(Padding(table, (1, 2, 0, 2)))
+            console.print(Padding(table, (0, 2, 1, 2)))
 
         if meta:
-            console.print()
             for k, v in meta:
                 if k == "broken" and v.lower() in ("none", "n/a", "-", "n/a."):
                     continue
@@ -413,7 +479,9 @@ def print_answer(text: str) -> None:
                     continue
                 console.print(
                     Padding(
-                        Text.from_markup(f"[cipher.label]{k}:[/cipher.label] [cipher.meta]{v}[/cipher.meta]"),
+                        Text.from_markup(
+                            f"[cipher.label]{k}:[/cipher.label] [cipher.meta]{v}[/cipher.meta]"
+                        ),
                         (0, 2),
                     )
                 )
@@ -422,22 +490,24 @@ def print_answer(text: str) -> None:
         return
 
     print()
-    print(dim("  ─" * 16))
+    print(dim("  " + ("─" * 40)))
+    print()
     if body:
         for ln in body.splitlines():
-            print(("  " + ln) if ln else "")
-    if files:
+            print(_pad(ln) if ln else "")
         print()
-        print(dim("  files:"))
+    if files:
+        print(dim("  files"))
         for f in files[:12]:
             print(f"    {f}")
-    if meta:
         print()
+    if meta:
         for k, v in meta:
             if k == "broken" and v.lower() in ("none", "n/a", "-"):
                 continue
             print(dim(f"  {k}: ") + v)
-    print(dim("  ─" * 16))
+        print()
+    print(dim("  " + ("─" * 40)))
     print()
 
 

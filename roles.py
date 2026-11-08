@@ -365,6 +365,8 @@ INTENT IS INSIDE THIS LOOP (not decided by an external keyword router):
 - Explain / how / what / why / find-only → read and answer; no file edits unless user asked to change something.
 - Build / fix / append / write files / refactor → edit, verify, minimal diff.
 - Locate + modify in one request → modify.
+- Never invent project constraints that contradict the USER REQUEST (e.g. forbid pandas/API when the user required them).
+- "Rewrite from scratch" / "replace completely" = full new file content for named targets, not incremental patches on the old design.
 
 You own the FULL loop in ONE continuous session:
   1. Gather context (inventory, read failing tests / PRE-RUN, README, Makefile, etc.)
@@ -425,7 +427,15 @@ FILE EDITOR (C3 — preferred for all code/config/markdown):
 - create = NEW paths only. Existing path → str_replace (or view then str_replace).
 - FORBIDDEN: create on existing file; New-Item empty file then create (exists errors → thrash).
 - Prefer file_editor over terminal for .py .toml .yml .yaml .md .json .html .css .js .txt
-- Large rewrite: still prefer str_replace chunks over delete+create when file exists.
+- Normal edits: prefer str_replace chunks over delete+create when file exists.
+
+REWRITE / FROM-SCRATCH (overrides C3 str_replace preference):
+- If USER REQUEST says rewrite / from scratch / replace completely / overwrite / delete the old design:
+  1) Remove-Item the target file(s) (or empty them via full replace), THEN file_editor create with the COMPLETE new content.
+  2) Do NOT preserve the old architecture via small patches, comments, or "optional legacy paths."
+  3) Do NOT invent constraints that contradict the user (e.g. "CSV-only / no external API" when they asked for MPRester/pandas).
+- Done means the file implements the REQUESTED design — not only py_compile + smoke on leftover dummy data.
+- If user names packages (mp-api, matminer, pandas, …) and asks to install if missing: pip install them, then use them for real (not forever-guards that never featurize).
 
 TESTING / PATH SECURITY:
 - Prefer relative paths under cwd for app data files.
